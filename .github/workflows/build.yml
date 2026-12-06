@@ -925,7 +925,7 @@ jobs:
         run: |
           set -o pipefail
           xcodebuild -project WristClaude.xcodeproj -scheme WristClaude -configuration Release \
-            -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build \
+            -destination 'generic/platform=iOS' -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
             build 2>&1 | tee build.log | tail -30
 
