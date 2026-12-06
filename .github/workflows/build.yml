@@ -1,0 +1,957 @@
+name: Build WristClaude IPA
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Write app source and project
+        run: |
+          mkdir -p Shared Phone Watch relay Plists
+          cat > Shared/Core.swift <<'WCEOF'
+          import Foundation
+          import SwiftUI
+          import WatchConnectivity
+
+          // MARK: Settings
+
+          struct Settings: Codable, Equatable {
+              var relayURL: String = ""
+              var relayToken: String = ""
+              var apiKey: String = ""
+              var model: String = "claude-sonnet-5-5"
+          }
+
+          final class SettingsStore: ObservableObject {
+              static let shared = SettingsStore()
+              @Published var settings: Settings {
+                  didSet { save() }
+              }
+              private let storeKey = "wristclaude.settings"
+
+              init() {
+                  if let d = UserDefaults.standard.data(forKey: storeKey),
+                     let s = try? JSONDecoder().decode(Settings.self, from: d) {
+                      settings = s
+                  } else {
+                      settings = Settings()
+                  }
+              }
+
+              private func save() {
+                  if let d = try? JSONEncoder().encode(settings) {
+                      UserDefaults.standard.set(d, forKey: storeKey)
+                  }
+              }
+          }
+
+          // MARK: Phone <-> Watch settings sync
+
+          final class Connectivity: NSObject, WCSessionDelegate {
+              static let shared = Connectivity()
+              var onSettings: ((Settings) -> Void)?
+
+              func start() {
+                  guard WCSession.isSupported() else { return }
+                  WCSession.default.delegate = self
+                  WCSession.default.activate()
+              }
+
+              func push(_ s: Settings) {
+                  guard WCSession.isSupported(),
+                        WCSession.default.activationState == .activated,
+                        let d = try? JSONEncoder().encode(s) else { return }
+                  try? WCSession.default.updateApplicationContext(["settings": d])
+              }
+
+              private func apply(_ ctx: [String: Any]) {
+                  guard let d = ctx["settings"] as? Data,
+                        let s = try? JSONDecoder().decode(Settings.self, from: d) else { return }
+                  DispatchQueue.main.async { self.onSettings?(s) }
+              }
+
+              func session(_ session: WCSession, activationDidCompleteWith activationState: WCSessionActivationState, error: Error?) {
+                  #if os(watchOS)
+                  apply(session.receivedApplicationContext)
+                  #else
+                  DispatchQueue.main.async { self.push(SettingsStore.shared.settings) }
+                  #endif
+              }
+
+              func session(_ session: WCSession, didReceiveApplicationContext applicationContext: [String: Any]) {
+                  apply(applicationContext)
+              }
+
+              #if os(iOS)
+              func sessionDidBecomeInactive(_ session: WCSession) {}
+              func sessionDidDeactivate(_ session: WCSession) { session.activate() }
+              #endif
+          }
+
+          // MARK: Models
+
+          struct CodeSession: Codable, Identifiable, Hashable {
+              let id: String
+              var title: String
+              var status: String
+          }
+
+          struct CodeMessage: Codable, Identifiable, Hashable {
+              let id: Int
+              let role: String
+              let text: String
+          }
+
+          struct Approval: Codable, Identifiable, Hashable {
+              let id: String
+              let session_id: String
+              let tool: String
+              let summary: String
+          }
+
+          struct NewSessionReply: Codable {
+              let id: String
+          }
+
+          struct ChatTurn: Identifiable, Hashable {
+              let id = UUID()
+              let role: String
+              let text: String
+          }
+
+          enum APIError: LocalizedError {
+              case notConfigured
+              case http(Int, String)
+              case bad(String)
+
+              var errorDescription: String? {
+                  switch self {
+                  case .notConfigured: return "Not set up yet. Open the iPhone app, Setup tab."
+                  case .http(let code, let body): return "HTTP \(code): \(String(body.prefix(140)))"
+                  case .bad(let m): return m
+                  }
+              }
+          }
+
+          // MARK: Relay client (the helper on your computer or server)
+
+          struct Relay {
+              let root: String
+              let token: String
+
+              init(_ s: Settings) throws {
+                  var r = s.relayURL.trimmingCharacters(in: .whitespacesAndNewlines)
+                  if r.isEmpty { throw APIError.notConfigured }
+                  if r.hasSuffix("/") { r.removeLast() }
+                  root = r
+                  token = s.relayToken
+              }
+
+              func call(_ path: String, method: String = "GET", body: [String: Any]? = nil) async throws -> Data {
+                  guard let url = URL(string: root + path) else { throw APIError.bad("Bad relay URL") }
+                  var req = URLRequest(url: url)
+                  req.httpMethod = method
+                  req.timeoutInterval = 30
+                  req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+                  if let body = body {
+                      req.httpBody = try JSONSerialization.data(withJSONObject: body)
+                      req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                  }
+                  let (data, resp) = try await URLSession.shared.data(for: req)
+                  guard let http = resp as? HTTPURLResponse else { throw APIError.bad("No response") }
+                  guard (200..<300).contains(http.statusCode) else {
+                      throw APIError.http(http.statusCode, String(data: data, encoding: .utf8) ?? "")
+                  }
+                  return data
+              }
+
+              func sessions() async throws -> [CodeSession] {
+                  let d = try await call("/v1/sessions")
+                  return try JSONDecoder().decode([CodeSession].self, from: d)
+              }
+
+              func messages(_ id: String) async throws -> [CodeMessage] {
+                  let d = try await call("/v1/sessions/\(id)/messages?limit=40")
+                  return try JSONDecoder().decode([CodeMessage].self, from: d)
+              }
+
+              func send(_ id: String, _ text: String) async throws {
+                  _ = try await call("/v1/sessions/\(id)/messages", method: "POST", body: ["text": text])
+              }
+
+              func createSession(prompt: String) async throws -> String {
+                  let d = try await call("/v1/sessions", method: "POST", body: ["prompt": prompt])
+                  return try JSONDecoder().decode(NewSessionReply.self, from: d).id
+              }
+
+              func approvals() async throws -> [Approval] {
+                  let d = try await call("/v1/approvals")
+                  return try JSONDecoder().decode([Approval].self, from: d)
+              }
+
+              func decide(_ id: String, allow: Bool) async throws {
+                  _ = try await call("/v1/approvals/\(id)", method: "POST", body: ["decision": allow ? "allow" : "deny"])
+              }
+          }
+
+          // MARK: Direct Claude chat (Anthropic Messages API)
+
+          struct ClaudeChat {
+              let key: String
+              let model: String
+
+              func send(_ turns: [ChatTurn]) async throws -> String {
+                  if key.isEmpty { throw APIError.bad("No API key. Add one in the iPhone app, Setup tab.") }
+                  guard let url = URL(string: "https://api.anthropic.com/v1/messages") else { throw APIError.bad("Bad URL") }
+                  var req = URLRequest(url: url)
+                  req.httpMethod = "POST"
+                  req.timeoutInterval = 90
+                  req.setValue(key, forHTTPHeaderField: "x-api-key")
+                  req.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
+                  req.setValue("application/json", forHTTPHeaderField: "content-type")
+                  let msgs: [[String: String]] = turns.map { ["role": $0.role, "content": $0.text] }
+                  let body: [String: Any] = [
+                      "model": model,
+                      "max_tokens": 1024,
+                      "system": "You are replying on a smartwatch. Keep answers short and plain.",
+                      "messages": msgs
+                  ]
+                  req.httpBody = try JSONSerialization.data(withJSONObject: body)
+                  let (data, resp) = try await URLSession.shared.data(for: req)
+                  let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                  let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+                  guard (200..<300).contains(code) else {
+                      let err = (json?["error"] as? [String: Any])?["message"] as? String
+                      throw APIError.http(code, err ?? (String(data: data, encoding: .utf8) ?? ""))
+                  }
+                  let parts = json?["content"] as? [[String: Any]] ?? []
+                  let text = parts.compactMap { $0["text"] as? String }.joined(separator: "\n")
+                  return text.isEmpty ? "(empty reply)" : text
+              }
+          }
+
+          extension String {
+              var statusColor: Color {
+                  switch self {
+                  case "running": return .orange
+                  case "waiting": return .red
+                  default: return .gray
+                  }
+              }
+          }
+          WCEOF
+          cat > Shared/Views.swift <<'WCEOF'
+          import SwiftUI
+
+          // MARK: Claude Code sessions
+
+          @MainActor
+          struct SessionsView: View {
+              @ObservedObject private var store = SettingsStore.shared
+              @State private var sessions: [CodeSession] = []
+              @State private var error: String?
+              @State private var showNew = false
+
+              var body: some View {
+                  List {
+                      if let e = error {
+                          Text(e).font(.footnote).foregroundColor(.red)
+                      }
+                      Button {
+                          showNew = true
+                      } label: {
+                          Label("New session", systemImage: "plus")
+                      }
+                      ForEach(sessions) { s in
+                          NavigationLink {
+                              SessionView(session: s)
+                          } label: {
+                              VStack(alignment: .leading, spacing: 2) {
+                                  Text(s.title).lineLimit(2)
+                                  Text(s.status).font(.caption2).foregroundColor(s.status.statusColor)
+                              }
+                          }
+                      }
+                  }
+                  .navigationTitle("Code")
+                  .task { await load() }
+                  .refreshable { await load() }
+                  .sheet(isPresented: $showNew) {
+                      NewSessionView(onDone: { Task { await load() } })
+                  }
+              }
+
+              func load() async {
+                  do {
+                      let r = try Relay(store.settings)
+                      sessions = try await r.sessions()
+                      error = nil
+                  } catch {
+                      self.error = error.localizedDescription
+                  }
+              }
+          }
+
+          @MainActor
+          struct NewSessionView: View {
+              @ObservedObject private var store = SettingsStore.shared
+              @Environment(\.dismiss) private var dismiss
+              var onDone: () -> Void
+              @State private var prompt = ""
+              @State private var busy = false
+              @State private var error: String?
+
+              var body: some View {
+                  NavigationStack {
+                      List {
+                          TextField("What should Claude Code do?", text: $prompt)
+                          Button(busy ? "Starting..." : "Start") { start() }
+                              .disabled(prompt.trimmingCharacters(in: .whitespaces).isEmpty || busy)
+                          if let e = error {
+                              Text(e).font(.footnote).foregroundColor(.red)
+                          }
+                      }
+                      .navigationTitle("New")
+                  }
+              }
+
+              func start() {
+                  busy = true
+                  Task {
+                      do {
+                          let r = try Relay(store.settings)
+                          _ = try await r.createSession(prompt: prompt)
+                          onDone()
+                          dismiss()
+                      } catch {
+                          self.error = error.localizedDescription
+                      }
+                      busy = false
+                  }
+              }
+          }
+
+          @MainActor
+          struct SessionView: View {
+              let session: CodeSession
+              @ObservedObject private var store = SettingsStore.shared
+              @State private var messages: [CodeMessage] = []
+              @State private var draft = ""
+              @State private var error: String?
+
+              var body: some View {
+                  List {
+                      if let e = error {
+                          Text(e).font(.footnote).foregroundColor(.red)
+                      }
+                      ForEach(messages) { m in
+                          VStack(alignment: .leading, spacing: 2) {
+                              Text(label(m.role)).font(.caption2).foregroundColor(.secondary)
+                              Text(m.text)
+                                  .font(.footnote)
+                                  .lineLimit(m.role == "tool" ? 4 : nil)
+                          }
+                      }
+                      TextField("Reply to Claude Code", text: $draft)
+                          .onSubmit { send() }
+                  }
+                  .navigationTitle(session.title)
+                  .task {
+                      await load()
+                      while !Task.isCancelled {
+                          try? await Task.sleep(nanoseconds: 4_000_000_000)
+                          await load()
+                      }
+                  }
+              }
+
+              func label(_ role: String) -> String {
+                  switch role {
+                  case "user": return "You"
+                  case "assistant": return "Claude"
+                  default: return "Tool"
+                  }
+              }
+
+              func load() async {
+                  do {
+                      let r = try Relay(store.settings)
+                      messages = try await r.messages(session.id)
+                      error = nil
+                  } catch {
+                      self.error = error.localizedDescription
+                  }
+              }
+
+              func send() {
+                  let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+                  guard !text.isEmpty else { return }
+                  draft = ""
+                  Task {
+                      do {
+                          let r = try Relay(store.settings)
+                          try await r.send(session.id, text)
+                          await load()
+                      } catch {
+                          self.error = error.localizedDescription
+                      }
+                  }
+              }
+          }
+
+          // MARK: Approvals
+
+          @MainActor
+          struct ApprovalsView: View {
+              @ObservedObject private var store = SettingsStore.shared
+              @State private var items: [Approval] = []
+              @State private var error: String?
+
+              var body: some View {
+                  List {
+                      if let e = error {
+                          Text(e).font(.footnote).foregroundColor(.red)
+                      }
+                      if items.isEmpty && error == nil {
+                          Text("Nothing waiting for approval.").font(.footnote).foregroundColor(.secondary)
+                      }
+                      ForEach(items) { a in
+                          NavigationLink {
+                              ApprovalDetail(approval: a, onDone: { Task { await load() } })
+                          } label: {
+                              VStack(alignment: .leading, spacing: 2) {
+                                  Text(a.tool).font(.headline)
+                                  Text(a.summary).font(.caption2).lineLimit(2)
+                              }
+                          }
+                      }
+                  }
+                  .navigationTitle("Approvals")
+                  .task {
+                      await load()
+                      while !Task.isCancelled {
+                          try? await Task.sleep(nanoseconds: 5_000_000_000)
+                          await load()
+                      }
+                  }
+                  .refreshable { await load() }
+              }
+
+              func load() async {
+                  do {
+                      let r = try Relay(store.settings)
+                      items = try await r.approvals()
+                      error = nil
+                  } catch {
+                      self.error = error.localizedDescription
+                  }
+              }
+          }
+
+          @MainActor
+          struct ApprovalDetail: View {
+              let approval: Approval
+              var onDone: () -> Void
+              @ObservedObject private var store = SettingsStore.shared
+              @Environment(\.dismiss) private var dismiss
+              @State private var error: String?
+
+              var body: some View {
+                  List {
+                      Text(approval.tool).font(.headline)
+                      Text(approval.summary).font(.footnote)
+                      Button("Allow") { decide(true) }.tint(.green)
+                      Button("Deny") { decide(false) }.tint(.red)
+                      if let e = error {
+                          Text(e).font(.footnote).foregroundColor(.red)
+                      }
+                  }
+                  .navigationTitle("Approve?")
+              }
+
+              func decide(_ allow: Bool) {
+                  Task {
+                      do {
+                          let r = try Relay(store.settings)
+                          try await r.decide(approval.id, allow: allow)
+                          onDone()
+                          dismiss()
+                      } catch {
+                          self.error = error.localizedDescription
+                      }
+                  }
+              }
+          }
+
+          // MARK: Plain Claude chat
+
+          @MainActor
+          struct ChatView: View {
+              @ObservedObject private var store = SettingsStore.shared
+              @State private var turns: [ChatTurn] = []
+              @State private var draft = ""
+              @State private var busy = false
+              @State private var error: String?
+
+              var body: some View {
+                  List {
+                      ForEach(turns) { t in
+                          VStack(alignment: .leading, spacing: 2) {
+                              Text(t.role == "user" ? "You" : "Claude").font(.caption2).foregroundColor(.secondary)
+                              Text(t.text).font(.footnote)
+                          }
+                      }
+                      if busy {
+                          ProgressView()
+                      }
+                      if let e = error {
+                          Text(e).font(.footnote).foregroundColor(.red)
+                      }
+                      TextField("Message Claude", text: $draft)
+                          .onSubmit { send() }
+                      if !turns.isEmpty {
+                          Button("Clear chat") { turns = []; error = nil }
+                      }
+                  }
+                  .navigationTitle("Chat")
+              }
+
+              func send() {
+                  let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+                  guard !text.isEmpty, !busy else { return }
+                  draft = ""
+                  error = nil
+                  turns.append(ChatTurn(role: "user", text: text))
+                  busy = true
+                  let snapshot = turns
+                  let chat = ClaudeChat(key: store.settings.apiKey, model: store.settings.model)
+                  Task {
+                      do {
+                          let reply = try await chat.send(snapshot)
+                          turns.append(ChatTurn(role: "assistant", text: reply))
+                      } catch {
+                          self.error = error.localizedDescription
+                      }
+                      busy = false
+                  }
+              }
+          }
+          WCEOF
+          cat > Phone/PhoneApp.swift <<'WCEOF'
+          import SwiftUI
+          import WatchConnectivity
+
+          @main
+          struct WristClaudePhoneApp: App {
+              init() {
+                  Connectivity.shared.start()
+              }
+
+              var body: some Scene {
+                  WindowGroup {
+                      PhoneRoot()
+                  }
+              }
+          }
+
+          struct PhoneRoot: View {
+              var body: some View {
+                  TabView {
+                      NavigationStack { SetupView() }
+                          .tabItem { Label("Setup", systemImage: "gearshape") }
+                      NavigationStack { SessionsView() }
+                          .tabItem { Label("Code", systemImage: "terminal") }
+                      NavigationStack { ApprovalsView() }
+                          .tabItem { Label("Approvals", systemImage: "checkmark.shield") }
+                      NavigationStack { ChatView() }
+                          .tabItem { Label("Chat", systemImage: "bubble.left") }
+                  }
+              }
+          }
+
+          @MainActor
+          struct SetupView: View {
+              @ObservedObject private var store = SettingsStore.shared
+              @State private var relayResult = ""
+              @State private var chatResult = ""
+              @State private var watchInfo = ""
+
+              var body: some View {
+                  Form {
+                      Section(header: Text("Claude Code relay"),
+                              footer: Text("The helper that runs on your computer or server. Run relay.py from the release page, then enter its address, for example http://192.168.1.20:8787 or your https tunnel URL.")) {
+                          TextField("Relay URL", text: $store.settings.relayURL)
+                              .textInputAutocapitalization(.never)
+                              .autocorrectionDisabled()
+                              .keyboardType(.URL)
+                          SecureField("Relay token", text: $store.settings.relayToken)
+                          Button("Test relay") { testRelay() }
+                          if !relayResult.isEmpty { Text(relayResult).font(.footnote) }
+                      }
+                      Section(header: Text("Claude chat"),
+                              footer: Text("Optional. An Anthropic API key lets the watch chat with Claude directly. It is stored on this phone and sent to your watch, nowhere else.")) {
+                          SecureField("Anthropic API key", text: $store.settings.apiKey)
+                          TextField("Model", text: $store.settings.model)
+                              .textInputAutocapitalization(.never)
+                              .autocorrectionDisabled()
+                          Button("Test chat") { testChat() }
+                          if !chatResult.isEmpty { Text(chatResult).font(.footnote) }
+                      }
+                      Section(header: Text("Apple Watch")) {
+                          Button("Send settings to watch") { Connectivity.shared.push(store.settings); refreshWatch() }
+                          Text(watchInfo).font(.footnote).foregroundColor(.secondary)
+                      }
+                  }
+                  .navigationTitle("WristClaude")
+                  .onAppear { refreshWatch() }
+                  .onChange(of: store.settings) { _ in Connectivity.shared.push(store.settings) }
+              }
+
+              func refreshWatch() {
+                  guard WCSession.isSupported() else { watchInfo = "Watch connectivity not supported."; return }
+                  let s = WCSession.default
+                  watchInfo = "Paired: \(s.isPaired ? "yes" : "no"). Watch app installed: \(s.isWatchAppInstalled ? "yes" : "no")."
+              }
+
+              func testRelay() {
+                  relayResult = "Checking..."
+                  Task {
+                      do {
+                          let r = try Relay(store.settings)
+                          let list = try await r.sessions()
+                          relayResult = "Connected. \(list.count) session(s)."
+                      } catch {
+                          relayResult = error.localizedDescription
+                      }
+                  }
+              }
+
+              func testChat() {
+                  chatResult = "Checking..."
+                  let chat = ClaudeChat(key: store.settings.apiKey, model: store.settings.model)
+                  Task {
+                      do {
+                          let reply = try await chat.send([ChatTurn(role: "user", text: "Reply with the single word: ready")])
+                          chatResult = "Claude says: \(reply)"
+                      } catch {
+                          chatResult = error.localizedDescription
+                      }
+                  }
+              }
+          }
+          WCEOF
+          cat > Watch/WatchApp.swift <<'WCEOF'
+          import SwiftUI
+
+          @main
+          struct WristClaudeWatchApp: App {
+              init() {
+                  Connectivity.shared.onSettings = { SettingsStore.shared.settings = $0 }
+                  Connectivity.shared.start()
+              }
+
+              var body: some Scene {
+                  WindowGroup {
+                      WatchRoot()
+                  }
+              }
+          }
+
+          struct WatchRoot: View {
+              @ObservedObject private var store = SettingsStore.shared
+
+              var body: some View {
+                  NavigationStack {
+                      List {
+                          NavigationLink("Chat with Claude") { ChatView() }
+                          NavigationLink("Claude Code") { SessionsView() }
+                          NavigationLink("Approvals") { ApprovalsView() }
+                          Section {
+                              Text(store.settings.relayURL.isEmpty && store.settings.apiKey.isEmpty
+                                   ? "Open the iPhone app to set up."
+                                   : "Set up from iPhone.")
+                                  .font(.caption2)
+                                  .foregroundColor(.secondary)
+                          }
+                      }
+                      .navigationTitle("WristClaude")
+                  }
+              }
+          }
+          WCEOF
+          cat > relay/relay.py <<'WCEOF'
+          #!/usr/bin/env python3
+          """WristClaude relay: lets the watch and phone app drive Claude Code on this computer.
+
+          Run:   RELAY_TOKEN=pick-a-long-secret RELAY_CWD=~/code/myproject python3 relay.py
+          Needs: Claude Code installed and logged in (the `claude` command works in a terminal).
+          It runs `claude -p` for each message and keeps the conversation with --resume.
+          By default Claude Code may only read files. To allow more, set for example
+          RELAY_ALLOWED_TOOLS="Read,Grep,Glob,Edit,Bash(git status)".
+          Use it on your home network, or behind a tunnel with HTTPS. Do not expose it bare.
+          """
+          import json, os, subprocess, sys, threading, time, uuid
+          from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+          TOKEN = os.environ.get("RELAY_TOKEN", "")
+          CWD = os.path.expanduser(os.environ.get("RELAY_CWD", "~"))
+          TOOLS = os.environ.get("RELAY_ALLOWED_TOOLS", "Read,Grep,Glob")
+          PORT = int(os.environ.get("RELAY_PORT", "8787"))
+          if not TOKEN:
+              sys.exit("Set RELAY_TOKEN to a long random secret first.")
+
+          LOCK = threading.Lock()
+          SESSIONS = {}  # id -> {title, status, claude_id, messages[]}
+
+
+          def add(s, role, text):
+              s["messages"].append({"id": len(s["messages"]) + 1, "role": role, "text": text})
+
+
+          def run_claude(sid, prompt):
+              s = SESSIONS[sid]
+              cmd = ["claude", "-p", prompt, "--output-format", "json", "--allowedTools", TOOLS]
+              if s["claude_id"]:
+                  cmd += ["--resume", s["claude_id"]]
+              try:
+                  out = subprocess.run(cmd, cwd=CWD, capture_output=True, text=True, timeout=1800)
+                  try:
+                      data = json.loads(out.stdout)
+                      s["claude_id"] = data.get("session_id") or s["claude_id"]
+                      text = data.get("result") or out.stdout.strip() or out.stderr.strip()
+                  except ValueError:
+                      text = (out.stdout or out.stderr).strip() or "(no output)"
+              except Exception as e:  # noqa
+                  text = "Relay error: %s" % e
+              with LOCK:
+                  add(s, "assistant", text)
+                  s["status"] = "idle"
+
+
+          def start_turn(sid, prompt):
+              with LOCK:
+                  s = SESSIONS[sid]
+                  add(s, "user", prompt)
+                  s["status"] = "running"
+              threading.Thread(target=run_claude, args=(sid, prompt), daemon=True).start()
+
+
+          class H(BaseHTTPRequestHandler):
+              def log_message(self, *a):
+                  pass
+
+              def reply(self, code, obj):
+                  b = json.dumps(obj).encode()
+                  self.send_response(code)
+                  self.send_header("Content-Type", "application/json")
+                  self.send_header("Content-Length", str(len(b)))
+                  self.end_headers()
+                  self.wfile.write(b)
+
+              def authed(self):
+                  if self.headers.get("Authorization", "") != "Bearer " + TOKEN:
+                      self.reply(401, {"error": "bad token"})
+                      return False
+                  return True
+
+              def body(self):
+                  n = int(self.headers.get("Content-Length") or 0)
+                  try:
+                      return json.loads(self.rfile.read(n) or b"{}")
+                  except ValueError:
+                      return {}
+
+              def do_GET(self):
+                  if not self.authed():
+                      return
+                  path, _, query = self.path.partition("?")
+                  parts = [p for p in path.split("/") if p]
+                  with LOCK:
+                      if parts == ["v1", "sessions"]:
+                          rows = [{"id": k, "title": v["title"], "status": v["status"]} for k, v in SESSIONS.items()]
+                          return self.reply(200, list(reversed(rows)))
+                      if len(parts) == 4 and parts[:2] == ["v1", "sessions"] and parts[3] == "messages":
+                          s = SESSIONS.get(parts[2])
+                          if not s:
+                              return self.reply(404, {"error": "no such session"})
+                          limit = 40
+                          for kv in query.split("&"):
+                              if kv.startswith("limit="):
+                                  limit = int(kv[6:] or 40)
+                          return self.reply(200, s["messages"][-limit:])
+                      if parts == ["v1", "approvals"]:
+                          return self.reply(200, [])  # approvals need the hook step, see the plan
+                  self.reply(404, {"error": "not found"})
+
+              def do_POST(self):
+                  if not self.authed():
+                      return
+                  parts = [p for p in self.path.split("?")[0].split("/") if p]
+                  b = self.body()
+                  if parts == ["v1", "sessions"]:
+                      prompt = (b.get("prompt") or "").strip()
+                      if not prompt:
+                          return self.reply(400, {"error": "prompt required"})
+                      sid = uuid.uuid4().hex[:8]
+                      with LOCK:
+                          SESSIONS[sid] = {"title": prompt[:40], "status": "idle", "claude_id": None, "messages": []}
+                      start_turn(sid, prompt)
+                      return self.reply(202, {"id": sid})
+                  if len(parts) == 4 and parts[:2] == ["v1", "sessions"] and parts[3] == "messages":
+                      if parts[2] not in SESSIONS:
+                          return self.reply(404, {"error": "no such session"})
+                      text = (b.get("text") or "").strip()
+                      if not text:
+                          return self.reply(400, {"error": "text required"})
+                      start_turn(parts[2], text)
+                      return self.reply(202, {"ok": True})
+                  self.reply(404, {"error": "not found"})
+
+
+          if __name__ == "__main__":
+              print("WristClaude relay on port %d, working dir %s, tools: %s" % (PORT, CWD, TOOLS))
+              ThreadingHTTPServer(("0.0.0.0", PORT), H).serve_forever()
+          WCEOF
+          cat > project.yml <<'WCEOF'
+          name: WristClaude
+          options:
+            bundleIdPrefix: com.amessnerdev
+            deploymentTarget:
+              iOS: "16.0"
+              watchOS: "9.0"
+          targets:
+            WristClaude:
+              type: application
+              platform: iOS
+              sources:
+                - Shared
+                - Phone
+              dependencies:
+                - target: WristClaudeWatch
+              info:
+                path: Plists/Phone.plist
+                properties:
+                  CFBundleDisplayName: WristClaude
+                  CFBundleShortVersionString: "$(MARKETING_VERSION)"
+                  CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+                  UILaunchScreen: {}
+                  UIApplicationSceneManifest:
+                    UIApplicationSupportsMultipleScenes: false
+                  UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+                  NSAppTransportSecurity:
+                    NSAllowsArbitraryLoads: true
+              settings:
+                base:
+                  PRODUCT_BUNDLE_IDENTIFIER: com.amessnerdev.wristclaude
+                  MARKETING_VERSION: "1.0"
+                  CURRENT_PROJECT_VERSION: "1"
+                  SWIFT_VERSION: "5.0"
+                  TARGETED_DEVICE_FAMILY: "1"
+                  ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+            WristClaudeWatch:
+              type: application
+              platform: watchOS
+              sources:
+                - Shared
+                - Watch
+              info:
+                path: Plists/Watch.plist
+                properties:
+                  CFBundleDisplayName: WristClaude
+                  CFBundleShortVersionString: "$(MARKETING_VERSION)"
+                  CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+                  WKApplication: true
+                  WKCompanionAppBundleIdentifier: com.amessnerdev.wristclaude
+                  WKRunsIndependentlyOfCompanionApp: true
+                  NSAppTransportSecurity:
+                    NSAllowsArbitraryLoads: true
+              settings:
+                base:
+                  PRODUCT_BUNDLE_IDENTIFIER: com.amessnerdev.wristclaude.watchkitapp
+                  MARKETING_VERSION: "1.0"
+                  CURRENT_PROJECT_VERSION: "1"
+                  SWIFT_VERSION: "5.0"
+                  ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+          WCEOF
+          cat > make_icon.py <<'WCEOF'
+          import zlib, struct, math, os
+          N = 1024
+          BG = (0x1B, 0x1B, 0x1F)
+          AC = (0xD9, 0x77, 0x57)
+          def seg(px, py, ax, ay, bx, by):
+              dx, dy = bx - ax, by - ay
+              t = max(0, min(1, ((px - ax) * dx + (py - ay) * dy) / (dx * dx + dy * dy)))
+              return math.hypot(px - (ax + t * dx), py - (ay + t * dy))
+          W = 56
+          rows = []
+          for y in range(N):
+              row = bytearray()
+              for x in range(N):
+                  d = min(seg(x, y, 330, 330, 560, 512), seg(x, y, 330, 694, 560, 512))
+                  on = d < W or (600 <= x <= 720 + 40 and abs(y - 700) < 34 and x >= 600)
+                  row += bytes(AC if on else BG)
+              rows.append(b"\x00" + bytes(row))
+          raw = b"".join(rows)
+          def chunk(t, d):
+              c = struct.pack(">I", len(d)) + t + d
+              return c + struct.pack(">I", zlib.crc32(t + d) & 0xffffffff)
+          png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", N, N, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b"")
+          for target, plat in (("Phone", "ios"), ("Watch", "watchos")):
+              d = target + "/Assets.xcassets/AppIcon.appiconset"
+              os.makedirs(d, exist_ok=True)
+              open(d + "/icon.png", "wb").write(png)
+              open(d + "/Contents.json", "w").write('{"images":[{"filename":"icon.png","idiom":"universal","platform":"%s","size":"1024x1024"}],"info":{"author":"xcode","version":1}}' % plat)
+              open(target + "/Assets.xcassets/Contents.json", "w").write('{"info":{"author":"xcode","version":1}}')
+          WCEOF
+
+      - name: Make icons
+        run: python3 make_icon.py
+
+      - name: Generate Xcode project
+        run: |
+          set -o pipefail
+          brew install xcodegen
+          xcodegen generate 2>&1 | tee xcodegen.log
+
+      - name: Build unsigned app with embedded watch app
+        run: |
+          set -o pipefail
+          xcodebuild -project WristClaude.xcodeproj -scheme WristClaude -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build 2>&1 | tee build.log | tail -30
+
+      - name: Package IPA
+        run: |
+          mkdir Payload
+          cp -R build/Build/Products/Release-iphoneos/WristClaude.app Payload/
+          ls Payload/WristClaude.app/Watch
+          zip -qry WristClaude.ipa Payload
+          ls -la WristClaude.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WristClaude-ipa
+          path: WristClaude.ipa
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "build-${{ github.run_number }}" WristClaude.ipa relay/relay.py \
+            --title "WristClaude build ${{ github.run_number }}" \
+            --notes "Unsigned iOS app with embedded watch app. Sign and install with Sideloadly or WatchBridge. relay.py is the Claude Code helper for your computer."
+
+      - name: Show errors
+        if: failure()
+        run: |
+          cat xcodegen.log build.log 2>/dev/null | grep -E "error|Error" | sort -u | head -9 | while IFS= read -r l; do echo "::error::${l:0:400}"; done
