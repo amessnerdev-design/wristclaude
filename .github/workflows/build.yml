@@ -880,7 +880,6 @@ jobs:
                   MARKETING_VERSION: "1.0"
                   CURRENT_PROJECT_VERSION: "1"
                   SWIFT_VERSION: "5.0"
-                  ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
           WCEOF
           cat > make_icon.py <<'WCEOF'
           import zlib, struct, math, os
@@ -905,7 +904,7 @@ jobs:
               c = struct.pack(">I", len(d)) + t + d
               return c + struct.pack(">I", zlib.crc32(t + d) & 0xffffffff)
           png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", N, N, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b"")
-          for target, plat in (("Phone", "ios"), ("Watch", "watchos")):
+          for target, plat in (("Phone", "ios"),):
               d = target + "/Assets.xcassets/AppIcon.appiconset"
               os.makedirs(d, exist_ok=True)
               open(d + "/icon.png", "wb").write(png)
